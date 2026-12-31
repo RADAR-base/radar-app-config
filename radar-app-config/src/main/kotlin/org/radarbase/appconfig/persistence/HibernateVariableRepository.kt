@@ -9,6 +9,7 @@ import org.radarbase.appconfig.persistence.hibernate.ConfigSpecs.ofLatestVersion
 import org.radarbase.appconfig.persistence.hibernate.ConfigSpecs.whereClientId
 import org.radarbase.appconfig.persistence.hibernate.ConfigSpecs.whereId
 import org.radarbase.appconfig.persistence.hibernate.ConfigSpecs.whereIdHasPrefix
+import org.radarbase.appconfig.persistence.hibernate.ConfigSpecs.whereNotDeleted
 import org.radarbase.appconfig.persistence.hibernate.ConfigSpecs.whereScopes
 import org.radarbase.appconfig.persistence.hibernate.ConfigSpecs.whereVersion
 import org.radarbase.jersey.hibernate.HibernateRepository
@@ -58,6 +59,8 @@ class HibernateVariableRepository(
             add(whereScopes(scopes))
             add(whereId(id))
             add(whereIdHasPrefix(prefix))
+            // Tombstones mark a config as removed and are never returned.
+            add(whereNotDeleted())
             if (version != null) {
                 add(whereVersion(version))
             } else {

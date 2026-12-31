@@ -46,6 +46,10 @@ class ConfigEntity {
     @Column
     var version: Int? = null
 
+    /** Tombstone marker: if the latest version of a config is deleted, the config is considered removed. */
+    @Column(nullable = false)
+    var deleted: Boolean = false
+
     @PrePersist
     fun onPrePersist() {
         if (createTimestamp == null) {

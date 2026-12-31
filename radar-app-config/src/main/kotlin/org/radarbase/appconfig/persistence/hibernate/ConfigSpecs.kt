@@ -29,6 +29,10 @@ object ConfigSpecs {
         if (version == null) null else cb.equal(root.get<Int>("version"), version)
     }
 
+    fun whereNotDeleted() = HibernateSpec<ConfigEntity> { root, _, cb ->
+        cb.isFalse(root.get("deleted"))
+    }
+
     fun ofLatestVersion() = HibernateSpec<ConfigEntity> { root, query, cb ->
         val subquery = query.subquery(Int::class.java)
         val subRoot = subquery.from(ConfigEntity::class.java)
