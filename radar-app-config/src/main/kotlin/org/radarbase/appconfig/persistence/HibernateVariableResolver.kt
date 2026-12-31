@@ -33,9 +33,19 @@ class HibernateVariableResolver(
         prefix: QualifiedId?,
         variables: Sequence<Pair<QualifiedId, Variable>>,
     ) = transact {
-        variables
+        val newVariables = variables
             .filter { (id, _) -> !id.isEmpty() }
-            .forEach { (id, variable) -> save(scope, id, variable) }
+            .toList()
+        val newNames = newVariables.mapTo(HashSet()) { (id, _) -> id.asString() }
+
+        // Replacing means that configs that are currently active in this scope (and prefix),
+        // but are not part of the new set, must be removed. Instead of deleting rows, which
+        // would erase their version history, a tombstone version is stored.
+        selectActiveNames(scope, prefix)
+            .filter { it !in newNames }
+            .forEach { name -> saveVersion(scope, QualifiedId(name), value = null, deleted = true) }
+
+        newVariables.forEach { (id, variable) -> save(scope, id, variable) }
         cache -= scope.asString()
     }
 
@@ -45,24 +55,34 @@ class HibernateVariableResolver(
         variable: Variable,
     ) {
         require(!id.isEmpty()) { "Cannot save variable without variable name" }
+        saveVersion(scope, id, value = variable.asOptString(), deleted = false)
+    }
 
-        // // Determine the next version based on the most recent stored config.
-        val nextVersion = ((selectMaxVersion(scope, id) ?: 0)) + 1
+    private fun EntityManager.saveVersion(
+        scope: Scope,
+        id: QualifiedId,
+        value: String?,
+        deleted: Boolean,
+    ) {
+        // Determine the next version based on the most recent stored config, including tombstones.
+        val nextVersion = (selectMaxVersion(scope, id) ?: 0) + 1
 
         val configEntity = ConfigEntity().apply {
             this.clientId = this@HibernateVariableResolver.clientId
             this.scope = scope.asString()
             this.name = id.asString()
-            this.value = variable.asOptString()
+            this.value = value
             this.createdByUser = createdByUsername
             this.version = nextVersion
+            this.deleted = deleted
         }
-        // Log creator info and basic identifiers at info level on creation
         logger.info(
-            "Created config entry: clientId={} scope={} name={} createdBy={}",
+            "{} config entry: clientId={} scope={} name={} version={} createdBy={}",
+            if (deleted) "Deleted" else "Created",
             configEntity.clientId,
             configEntity.scope,
             configEntity.name,
+            configEntity.version,
             configEntity.createdByUser,
         )
         persist(configEntity)
@@ -147,29 +167,25 @@ class HibernateVariableResolver(
             .asSequence()
     }
 
-    private fun EntityManager.deleteConfig(
+    /** Names of configs in [scope] (optionally with [prefix]) whose latest version is not deleted. */
+    private fun EntityManager.selectActiveNames(
         scope: Scope,
         prefix: QualifiedId?,
-    ): Query = if (prefix == null || prefix.isEmpty()) {
-        deleteConfig(scope)
-    } else {
-        deleteConfig(scope, prefix.asString())
-    }
-
-    private fun EntityManager.deleteConfig(
-        scope: Scope,
-    ): Query = createQuery("DELETE FROM Config c WHERE c.scope = :scope AND c.clientId = :clientId")
-        .setParameter("scope", scope.asString())
-        .setParameter("clientId", clientId)
-
-    private fun EntityManager.deleteConfig(
-        scope: Scope,
-        prefix: String,
-    ): Query =
-        createQuery("DELETE FROM Config c WHERE c.scope = :scope AND c.clientId = :clientId AND c.name LIKE :prefix")
+    ): List<String> {
+        val hasPrefix = prefix != null && !prefix.isEmpty()
+        return createQuery(
+            """SELECT c.name FROM Config c
+                WHERE c.scope = :scope AND c.clientId = :clientId
+                ${if (hasPrefix) "AND c.name LIKE :prefix" else ""}
+                AND c.deleted = false
+                AND $LATEST_VERSION""",
+            String::class.java,
+        )
             .setParameter("scope", scope.asString())
             .setParameter("clientId", clientId)
-            .setParameter("prefix", "$prefix%")
+            .apply { if (hasPrefix) setParameter("prefix", "${prefix!!.asString()}%") }
+            .resultList
+    }
 
     private fun EntityManager.selectConfig(
         scope: Scope,
@@ -187,12 +203,10 @@ class HibernateVariableResolver(
     private fun EntityManager.selectConfig(
         scope: Scope,
     ): LongArray = createQuery(
-        """SELECT c.id FROM Config c 
-            WHERE c.scope = :scope AND c.clientId = :clientId 
-            AND c.version = (
-                SELECT max(c2.version) FROM Config c2 
-                WHERE c2.scope = c.scope AND c2.clientId = c.clientId AND c2.name = c.name
-            )""",
+        """SELECT c.id FROM Config c
+            WHERE c.scope = :scope AND c.clientId = :clientId
+            AND c.deleted = false
+            AND $LATEST_VERSION""",
         java.lang.Long::class.java,
     )
         .setParameter("scope", scope.asString())
@@ -205,12 +219,10 @@ class HibernateVariableResolver(
         scope: Scope,
         prefix: String,
     ): LongArray = createQuery(
-        """SELECT c.id FROM Config c 
-            WHERE c.scope = :scope AND c.clientId = :clientId AND c.name LIKE :prefix 
-            AND c.version = (
-              SELECT max(c2.version) FROM Config c2 
-              WHERE c2.scope = c.scope AND c2.clientId = c.clientId AND c2.name = c.name
-            )""",
+        """SELECT c.id FROM Config c
+            WHERE c.scope = :scope AND c.clientId = :clientId AND c.name LIKE :prefix
+            AND c.deleted = false
+            AND $LATEST_VERSION""",
         java.lang.Long::class.java,
     )
         .setParameter("scope", scope.asString())
@@ -226,35 +238,37 @@ class HibernateVariableResolver(
     ): TypedQuery<ConfigEntity> = createQuery(
         """SELECT c FROM Config c
             WHERE c.scope IN (:scopes) AND c.clientId = :clientId AND c.name = :name
-            AND c.version = (
-              SELECT max(c2.version) FROM Config c2
-              WHERE c2.scope = c.scope AND c2.clientId = c.clientId AND c2.name = c.name
-            )""",
+            AND c.deleted = false
+            AND $LATEST_VERSION""",
         ConfigEntity::class.java,
     )
         .setParameter("scopes", scopes.map { it.asString() })
         .setParameter("clientId", clientId)
         .setParameter("name", name.asString())
 
-    // New helper to select versions list for a single scope and id
+    // Version history for a single scope and id. Tombstones are not returned as versions.
     private fun EntityManager.selectConfigVersions(
         scope: Scope,
         id: QualifiedId,
     ): TypedQuery<ConfigEntity> = createQuery(
-        "SELECT c FROM Config c WHERE c.scope = :scope AND c.clientId = :clientId AND c.name = :name ORDER BY c.version DESC",
+        """SELECT c FROM Config c
+            WHERE c.scope = :scope AND c.clientId = :clientId AND c.name = :name AND c.deleted = false
+            ORDER BY c.version DESC""",
         ConfigEntity::class.java,
     )
         .setParameter("scope", scope.asString())
         .setParameter("clientId", clientId)
         .setParameter("name", id.asString())
 
-    // New helper to select a specific version for a single scope and id
+    // A specific version for a single scope and id. Tombstones are not returned as versions.
     private fun EntityManager.selectConfigVersion(
         scope: Scope,
         id: QualifiedId,
         version: Int,
     ): TypedQuery<ConfigEntity> = createQuery(
-        "SELECT c FROM Config c WHERE c.scope = :scope AND c.clientId = :clientId AND c.name = :name AND c.version = :version",
+        """SELECT c FROM Config c
+            WHERE c.scope = :scope AND c.clientId = :clientId AND c.name = :name
+            AND c.version = :version AND c.deleted = false""",
         ConfigEntity::class.java,
     )
         .setParameter("scope", scope.asString())
@@ -262,7 +276,7 @@ class HibernateVariableResolver(
         .setParameter("name", id.asString())
         .setParameter("version", version)
 
-    // Helper to compute the max version number
+    // Helper to compute the max version number, including tombstones.
     private fun EntityManager.selectMaxVersion(
         scope: Scope,
         id: QualifiedId,
@@ -288,9 +302,11 @@ class HibernateVariableResolver(
 
     private fun EntityManager.listConfig(
         scopes: List<Scope>,
-    ): TypedQuery<ConfigEntity> = createQuery(
-        "SELECT DISTINCT c.clientId, c.name FROM Config c WHERE c.scope IN (:scopes) AND c.clientId = :clientId",
-        ConfigEntity::class.java,
+    ): Query = createQuery(
+        """SELECT DISTINCT c.clientId, c.name FROM Config c
+            WHERE c.scope IN (:scopes) AND c.clientId = :clientId
+            AND c.deleted = false
+            AND $LATEST_VERSION""",
     )
         .setParameter("scopes", scopes.map { it.asString() })
         .setParameter("clientId", clientId)
@@ -298,15 +314,23 @@ class HibernateVariableResolver(
     private fun EntityManager.listConfigPrefix(
         scopes: List<Scope>,
         prefix: String,
-    ): TypedQuery<ConfigEntity> = createQuery(
-        "SELECT DISTINCT c.clientId, c.name FROM Config c WHERE c.scope IN (:scopes) AND c.clientId = :clientId AND c.name LIKE :prefix",
-        ConfigEntity::class.java,
+    ): Query = createQuery(
+        """SELECT DISTINCT c.clientId, c.name FROM Config c
+            WHERE c.scope IN (:scopes) AND c.clientId = :clientId AND c.name LIKE :prefix
+            AND c.deleted = false
+            AND $LATEST_VERSION""",
     )
         .setParameter("scopes", scopes.map { it.asString() })
         .setParameter("clientId", clientId)
         .setParameter("prefix", "$prefix%")
 
     companion object {
+        /** JPQL condition selecting only the most recent version (which may be a tombstone) of each config. */
+        private const val LATEST_VERSION = """c.version = (
+                SELECT max(c2.version) FROM Config c2
+                WHERE c2.scope = c.scope AND c2.clientId = c.clientId AND c2.name = c.name
+            )"""
+
         private fun ConfigEntity.toResolvedVariable() = ResolvedVariable(
             SimpleScope(scope),
             QualifiedId(name),
